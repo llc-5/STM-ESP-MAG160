@@ -1,13 +1,13 @@
 /* ============================================================================
- * STM32F103CBT6 接收端 —— 热成像 160×120 伪彩图放大到 240×180 显示
+ * STM32F103CBT6 接收端 —— 热成像 160×120 伪彩图按原生 1:1 显示
  *
  * 数据来源：ESP32-S31（MAG160Core 热成像）经 SPI 逐行送来 8bit 调色板索引。
- * 一包 165 字节 = 5 字节头 + 160 字节索引，120 行一帧，8MHz。
+ * 一包 166 字节 = 6 字节头 + 160 字节索引，120 行一帧，8MHz。
  *
  * 本端职责：
  *   1. SPI2 从机 + DMA1_Channel4 收整包（从机没有流控，必须 DMA，否则 OVR 丢字节）
  *   2. 校验 magic / 行号 / 异或
- *   3. 查 s_palette 把 8bit 索引转 RGB565，同时 1.5 倍最近邻放大到 240 宽
+ *   3. 查 s_palette 把 8bit 索引转 RGB565，按 160×120 原生 1:1 居中写屏
  *   4. 写 ILI9341（硬件 SPI1 @18MHz）
  *
  * 屏接线（沿用原工程 ili9341.h）：
@@ -21,7 +21,7 @@
  * 所以按「一行一包」流送：收一行立刻放大查表写屏，不存整帧。
  *
  * 帧率估算：
- *   收包 165B @8MHz ≈ 165us，写屏 480B @18MHz ≈ 213us，
+ *   收包 166B @8MHz ≈ 166us，写屏 320B @18MHz ≈ 142us，
  *   串行 ≈ 378us/行 × 120 行 ≈ 45ms → 约 22fps，
  *   高于热成像源帧率 15fps，不会因为链路慢而丢帧。
  * ========================================================================== */
@@ -63,15 +63,15 @@
 
 static uint8_t s_pkt[LINK_PKT_BYTES];
 
-/* 放大后的一行：最大 240 像素 × 2 字节（高字节在前） */
-static uint8_t s_row[240 * 2];
+/* 一行像素：最大 160 像素 × 2 字节（高字节在前） */
+static uint8_t s_row[160 * 2];
 
-/* 两张输出→源列的映射表：
- *   横屏 dir 0/2：240 像素输出，源 160 列
- *   竖屏 dir 1/3：180 像素输出，源 120 列（ESP32 已按 90° 转好，行宽从 160 变 120）
- * 预计算成表，避免每像素做一次除法（每帧 28800 次除法约 4ms）。 */
-static uint8_t s_map240[240];
-static uint8_t s_map180[180];
+/* 输出→源列的映射表。现在按 160×120 原生 1:1 显示，不做放大：
+ *   横屏 dir 0/2：160 输出列 ← 源 160 列
+ *   竖屏 dir 1/3：120 输出列 ← 源 120 列（ESP32 已按 90° 转好）
+ * 保留表结构，以后要再放大只改这里的初值即可。 */
+static uint8_t s_map160[160];
+static uint8_t s_map120[120];
 
 /* 统计计数 */
 static uint16_t n_ok, n_timeout, n_magic, n_xor, n_row;
@@ -118,12 +118,12 @@ static void link_gpio_init(void)
     SPI2->I2SCFGR = 0;
     SPI2->CR1     = LINK_SPI_CR1_SPE;
 
-    /* 放大映射表 */
-    for (i = 0; i < 240; i++) {
-        s_map240[i] = (uint8_t)(((uint32_t)i * 160u) / 240u);
+    /* 1:1 映射表：输出第 i 列就是源第 i 列 */
+    for (i = 0; i < 160; i++) {
+        s_map160[i] = (uint8_t)i;
     }
-    for (i = 0; i < 180; i++) {
-        s_map180[i] = (uint8_t)(((uint32_t)i * 120u) / 180u);
+    for (i = 0; i < 120; i++) {
+        s_map120[i] = (uint8_t)i;
     }
 
     /* 独立看门狗：约 2s。主循环每轮喂狗，卡死自动复位。
@@ -206,7 +206,7 @@ static uint8_t pkt_xor_ok(void)
     return (x == 0);
 }
 
-/* 把一行索引放大并查表转 RGB565（高字节在前） */
+/* 把一行索引查表转 RGB565（高字节在前），1:1 输出 */
 static void expand_row(const uint8_t *src, const uint8_t *map, uint16_t dst_w)
 {
     uint16_t x;
@@ -301,12 +301,12 @@ int main(void)
         if (dir >= LINK_DIR_COUNT) dir = LINK_DIR_0;
         rot    = (dir == LINK_DIR_90 || dir == LINK_DIR_270);
         rows   = rot ? LINK_PIX_W : LINK_PIX_H;      /* 源行数 160 / 120 */
-        dst_w  = rot ? 180 : 240;
-        ox     = rot ? 30 : 0;
+        dst_w  = rot ? 120 : 160;                    /* 原生 1:1，不放大 */
+        ox     = rot ? 60 : 40;                       /* 在 240 宽屏上居中 */
         oy     = rot ? 40 : LINK_DISP_Y;             /* 竖屏 40，横屏 70 */
-        disp_h = rot ? 240 : LINK_DISP_H;            /* 竖屏 240，横屏 180 */
+        disp_h = rot ? 160 : LINK_DISP_H;            /* 竖屏 160，横屏 120 */
         top_h  = oy;
-        map    = rot ? s_map180 : s_map240;
+        map    = rot ? s_map120 : s_map160;
 
         /* 方向变了：整屏重来，否则四周会残留下上一方向的图像 */
         if (dir != last_dir) {
@@ -335,9 +335,9 @@ int main(void)
 
         expand_row(s_pkt + LINK_HDR_BYTES, map, dst_w);
 
-        /* 行也要放大：源第 row 行铺到目标行 [y0, y1)。
-         * 之前只做了列放大、没做行放大，120 个源行只写了 120 个屏幕行，
-         * 画面实际是 240×120，所以又扁又小。 */
+        /* 源第 row 行铺到目标行 [y0, y1)。
+         * 当前 disp_h == rows，所以 y1 = y0 + 1，即 1:1；
+         * 以后要再放大，只需改 disp_h，这里不用动。 */
         y0 = (uint16_t)(((uint32_t)row * disp_h) / rows);
         y1 = (uint16_t)((((uint32_t)row + 1u) * disp_h) / rows);
         if (y1 <= y0) y1 = (uint16_t)(y0 + 1u);
